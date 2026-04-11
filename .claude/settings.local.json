@@ -9,7 +9,21 @@
       "Bash(git commit:*)",
       "Bash(git config:*)",
       "Bash(ollama --version)",
-      "Bash(ollama list:*)"
+      "Bash(ollama list:*)",
+      "Bash(sed 's/\": \\\\[//')",
+      "Bash(sed 's/\"//g')",
+      "Bash(grep -oP '[A-Z]{3,5}')",
+      "Bash(grep -oP '\\\\d$')",
+      "Bash(xargs head:*)",
+      "Bash(sed 's/\\\\.txt$//')",
+      "Bash(grep -oP '[A-Z]{3,5}\\\\d+')",
+      "Bash(awk '{print $1, $2}')",
+      "Bash(sort -k2,2 -k3,3n)",
+      "Bash(claude skill:*)",
+      "Bash(ls -d */Journal*)",
+      "Bash(ls *.json)",
+      "Bash(ls:*)",
+      "Bash(grep -E \"\\(README|PLAN|SUMMARY|QUICK|\\\\.json$\\)\")"
     ]
   }
 }

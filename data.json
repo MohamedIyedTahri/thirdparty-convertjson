@@ -14,7 +14,13 @@
       "Dénommée",
       "Nom",
       "Raison social",
-      "Raison sociae"
+      "Raison sociae",
+      "La société prend la dénomination",
+      "La société prend le nom",
+      "La société prend la dénomination sociale",
+      "prend la dénomination",
+      "prend le nom",
+      "sous la dénomination"
     ],
     "nom_commercial": [
       "Nom commercial",
