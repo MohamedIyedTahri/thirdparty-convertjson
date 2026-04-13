@@ -8,6 +8,81 @@ All regex-based, no LLM.
 import re
 
 
+_PAGE_HEADER_RE = re.compile(
+    r'^(?:-+\s*)?(?:page\s+\d+\s*-+|sommaire|traduction\s+francaise)(?:\s*-+)?$',
+    re.IGNORECASE,
+)
+_TOC_LINE_RE = re.compile(r'^.{0,120}\.{4,}\s*\d+(?:\s*\.{2,}\s*\d+)*\s*$', re.IGNORECASE)
+_COLUMN_BREAK_RE = re.compile(r'\[\s*column\s+break\s*\]', re.IGNORECASE)
+
+
+def _looks_like_page_noise(line: str) -> bool:
+    """Return True for boilerplate headers, TOC lines, and other page noise."""
+    normalized = re.sub(r'\s+', ' ', line).strip()
+    if not normalized:
+        return True
+
+    lowered = normalized.lower()
+    if _PAGE_HEADER_RE.match(normalized):
+        return True
+    if lowered.startswith("page ") and "---" in lowered:
+        return True
+    if lowered.startswith("[column break]") or lowered == "column break":
+        return True
+    if "traduction francaise" in lowered:
+        return True
+    if "sommaire" in lowered and len(lowered.split()) <= 4:
+        return True
+    if lowered.startswith("l'admini") or lowered.startswith("l’admini"):
+        return True
+    if "administration decline toute responsabilite" in lowered:
+        return True
+    if _TOC_LINE_RE.match(normalized) and sum(ch.isdigit() for ch in normalized) >= 4:
+        return True
+    if normalized.count("...") >= 3 and sum(ch.isdigit() for ch in normalized) >= 2:
+        return True
+    return False
+
+
+def clean_text(raw_text: str) -> str:
+    """Normalize noisy OCR/legal text and remove page-level boilerplate."""
+    if not raw_text:
+        return ""
+
+    text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\xa0", " ")
+    text = _COLUMN_BREAK_RE.sub("\n", text)
+
+    # Remove line-break hyphenation artifacts.
+    text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)
+
+    # Normalize separator spacing and trailing spaces.
+    text = re.sub(r"\s*[:：]\s*", ": ", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n[ \t]+", "\n", text)
+
+    cleaned_lines = []
+    blank_run = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            blank_run += 1
+            if blank_run <= 1:
+                cleaned_lines.append("")
+            continue
+
+        blank_run = 0
+        if _looks_like_page_noise(stripped):
+            continue
+
+        cleaned_lines.append(stripped)
+
+    text = "\n".join(cleaned_lines)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+
+    return text.strip()
+
+
 # ── French month names ───────────────────────────────────────────────────────
 
 FRENCH_MONTHS = {
@@ -429,8 +504,8 @@ def clean_nominal_value(raw: str) -> dict | str:
 
 
 # ── Junk char strip patterns for company names ──────────────────────────────
-_NAME_JUNK_LEADING = '|»"\'.,;:-–—«*()[]{}""\u201c\u201d\u2018\u2019'
-_NAME_JUNK_TRAILING = '.,;:-–—«»*()[]{}""\u201c\u201d\u2018\u2019'
+_NAME_JUNK_LEADING = '|»"\'.,;:-–—«*()[]{}_'
+_NAME_JUNK_TRAILING = '.,;:-–—«»*()[]{}_'
 
 
 _NAME_TRAILING_NOISE_RE = re.compile(
@@ -452,6 +527,12 @@ def clean_denomination(raw: str) -> str | None:
     if not raw or not isinstance(raw, str):
         return raw if raw else None
     name = raw.strip()
+    if _looks_like_page_noise(name):
+        return None
+    name = re.sub(r'^_+\s*', '', name)
+    name = re.sub(r'\s*_+$', '', name)
+    if not re.search(r'[A-Za-zÀ-ÿ]', name):
+        return None
     while name and name[0] in _NAME_JUNK_LEADING:
         name = name[1:].strip()
     while name and name[-1] in _NAME_JUNK_TRAILING:
@@ -470,6 +551,18 @@ def clean_denomination(raw: str) -> str | None:
     while prev != name:
         prev = name
         name = _NAME_TRAILING_NOISE_RE.sub('', name).strip()
+
+    # Long underscore runs are usually document separators, not part of names.
+    name = re.split(r'\s*_{5,}\s*', name, maxsplit=1)[0].strip()
+
+    # Drop journal section boilerplate that can precede the real denomination.
+    name = re.sub(
+        r'^(?:soci[eé]t[eé]s?\s+[àa]\s+responsabilit[eé]s?\s+limit[eé]es?\s+)+',
+        '',
+        name,
+        flags=re.IGNORECASE,
+    )
+    name = re.sub(r'^(?:soci[eé]t[eé]s?\s+anonymes?\s+)+', '', name, flags=re.IGNORECASE)
     # Re-strip trailing junk after noise removal
     while name and name[-1] in _NAME_JUNK_TRAILING:
         name = name[:-1].strip()

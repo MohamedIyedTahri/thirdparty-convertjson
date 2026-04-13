@@ -12,8 +12,10 @@ import glob
 import json
 import multiprocessing as mp
 import os
+import re
 import sys
 import time
+import unicodedata
 
 from .utils import parse_filename, normalize
 from .parser import parse_document
@@ -21,8 +23,117 @@ from .classifier import (
     build_label_lookup, classify_label, classify_document,
     detect_events, _build_prefix_keys,
 )
-from .cleaners import apply_cleaners
+from .cleaners import apply_cleaners, clean_text
+from .nlp_enrichment import enrich_notice
 from .structurer import structure_output
+
+
+REFERENCE_REGEX = re.compile(r"^20\d{2}[A-Z0-9\-/\s]{4,}$")
+
+
+def normalize_for_match(text: str) -> str:
+    text = text.lower()
+    text = unicodedata.normalize("NFD", text)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def extract_summary_sections(lines: list[str]) -> tuple[list[str], int]:
+    sections: list[str] = []
+    in_summary = False
+    summary_end_idx = 0
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+
+        if normalize_for_match(stripped) == "sommaire":
+            in_summary = True
+            continue
+
+        if not in_summary:
+            continue
+
+        if not stripped and sections:
+            summary_end_idx = i
+            break
+
+        if stripped and len(stripped) > 3 and not re.search(r"\s\d+$", stripped):
+            if not line.startswith(" " * 4):
+                sections.append(stripped)
+
+    return sections, summary_end_idx
+
+
+def find_block1_start(lines: list[str], sections: list[str], summary_end_idx: int) -> int:
+    if not sections or summary_end_idx == 0:
+        return max(summary_end_idx, 0)
+
+    section_norms = [normalize_for_match(section) for section in sections]
+    for i in range(summary_end_idx, len(lines)):
+        stripped = lines[i].strip()
+        if not stripped:
+            continue
+
+        if stripped.isupper() or (len(stripped.split()) > 1 and stripped[0].isupper()):
+            line_norm = normalize_for_match(stripped)
+            for section_norm in section_norms:
+                if section_norm in line_norm or line_norm in section_norm:
+                    return i
+
+    return summary_end_idx
+
+
+def find_reference_indices(lines: list[str]) -> list[int]:
+    refs = []
+    for i, line in enumerate(lines):
+        candidate = re.sub(r"\s+", "", line.strip())
+        if REFERENCE_REGEX.match(candidate):
+            refs.append(i)
+    return refs
+
+
+def split_notices(block1_lines: list[str]) -> list[dict]:
+    notices = []
+    current_lines: list[str] = []
+
+    for line in block1_lines:
+        stripped = line.strip()
+        candidate = re.sub(r"\s+", "", stripped)
+
+        if REFERENCE_REGEX.match(candidate):
+            content = "\n".join(current_lines).strip()
+            notices.append({"reference_code": candidate, "content": content})
+            current_lines = []
+        else:
+            current_lines.append(line)
+
+    if current_lines:
+        content = "\n".join(current_lines).strip()
+        if content:
+            notices.append({"reference_code": "", "content": content})
+
+    return notices
+
+
+def organize_text(text: str) -> dict:
+    lines = text.splitlines()
+    sections, summary_end_idx = extract_summary_sections(lines)
+    block1_start = find_block1_start(lines, sections, summary_end_idx)
+    ref_indices = find_reference_indices(lines)
+
+    if not ref_indices:
+        return {"block0": {"raw_text": "\n".join(lines).strip()}, "block1": {"notices": []}, "block2": {"raw_text": ""}}
+
+    last_ref_index = ref_indices[-1]
+    block0 = "\n".join(lines[:block1_start]).strip()
+    block1_lines = lines[block1_start : last_ref_index + 1]
+    block2 = "\n".join(lines[last_ref_index + 1 :]).strip()
+    return {
+        "block0": {"raw_text": block0},
+        "block1": {"notices": split_notices(block1_lines)},
+        "block2": {"raw_text": block2},
+    }
 
 
 def load_schema(data_json_path: str) -> dict:
@@ -35,76 +146,92 @@ def process_file(args: tuple) -> dict:
     """
     Process a single .txt file → structured JSON record.
 
-    args = (filepath, label_lookup, prefix_keys, events_schema)
+    args = (filepath, label_lookup, prefix_keys, events_schema, nlp_enabled, nlp_model)
     """
-    filepath, label_lookup, prefix_keys, events_schema = args
+    filepath, label_lookup, prefix_keys, events_schema, nlp_enabled, nlp_model = args
 
     # Read file
     try:
         with open(filepath, encoding="utf-8", errors="replace") as f:
             lines = [ln.rstrip("\n") for ln in f.readlines()]
     except Exception as e:
-        return {"_error": str(e), "_file": filepath}
+        return {"records": [], "errors": [{"_error": str(e), "_file": filepath}]}
 
-    # Parse filename
+    raw_text = "\n".join(lines)
+    cleaned_text = clean_text(raw_text)
+    organized = organize_text(cleaned_text)
+    notices = organized.get("block1", {}).get("notices", []) or []
+    if not notices and cleaned_text:
+        notices = [{"reference_code": "", "content": cleaned_text}]
+
     stem = os.path.splitext(os.path.basename(filepath))[0]
     folder = os.path.basename(os.path.dirname(filepath))
     filename_meta = parse_filename(stem)
+    records = []
+    errors = []
 
-    # Step 1: Structure-first parse
-    parsed = parse_document(lines)
+    for index, notice in enumerate(notices, 1):
+        raw_notice = str(notice.get("content") or "").strip()
+        if not raw_notice:
+            continue
 
-    # Step 2: Classify labels
-    classified_fields = {}
-    extra_fields = {}
+        notice_text = clean_text(raw_notice)
+        parsed = parse_document(notice_text.splitlines())
 
-    for label, value, line_num in parsed["fields"]:
-        canonical = classify_label(label, label_lookup, prefix_keys)
-        if canonical:
-            # If field already captured, keep the first occurrence
-            if canonical not in classified_fields:
-                classified_fields[canonical] = value
-        else:
-            # Unknown label → extra_fields
-            key = normalize(label).replace(" ", "_")
-            if key and key not in extra_fields:
-                extra_fields[key] = value
+        classified_fields = {}
+        extra_fields = {}
 
-    # Step 3: Detect document type
-    field_names = list(classified_fields.keys())
-    doc_type = classify_document(filename_meta, parsed["header"],
-                                parsed["preamble"], field_names)
+        for label, value, line_num in parsed["fields"]:
+            canonical = classify_label(label, label_lookup, prefix_keys)
+            if canonical:
+                if canonical not in classified_fields:
+                    classified_fields[canonical] = value
+            else:
+                key = normalize(label).replace(" ", "_")
+                if key and key not in extra_fields:
+                    extra_fields[key] = value
 
-    # Step 4: Detect events
-    full_text = "\n".join(lines)
-    events = detect_events(full_text, events_schema)
+        field_names = list(classified_fields.keys())
+        doc_type = classify_document(filename_meta, parsed["header"], parsed["preamble"], field_names)
+        events = detect_events(notice_text, events_schema)
+        cleaned = apply_cleaners(classified_fields)
+        if extra_fields:
+            cleaned["_extra"] = extra_fields
 
-    # Step 5: Apply value cleaners
-    cleaned = apply_cleaners(classified_fields)
+        ref = str(notice.get("reference_code") or f"N{index}")
+        meta = {
+            "file_name": os.path.basename(filepath),
+            "document_id": f"{stem}__{ref}" if ref else stem,
+            "folder": folder,
+            "header": parsed["header"],
+            "preamble": parsed["preamble"],
+            "reference": parsed["reference"],
+            "doc_type": doc_type,
+            "events": events,
+            "year": filename_meta.get("year"),
+            "type_code": filename_meta.get("type_code"),
+            "type_label": filename_meta.get("type_label"),
+            "version": filename_meta.get("version"),
+            "notice_reference": ref,
+            "notice_index": index,
+        }
 
-    # Add extra fields (uncleaned, they're unknown)
-    if extra_fields:
-        cleaned["_extra"] = extra_fields
+        event_model = enrich_notice(
+            notice_text,
+            doc_type=doc_type,
+            events_schema=events_schema,
+            enable_nlp=nlp_enabled,
+            model_name=nlp_model,
+        )
 
-    # Step 6: Structure into nested JSON
-    meta = {
-        "file_name": os.path.basename(filepath),
-        "document_id": stem,
-        "folder": folder,
-        "header": parsed["header"],
-        "preamble": parsed["preamble"],
-        "reference": parsed["reference"],
-        "doc_type": doc_type,
-        "events": events,
-        "year": filename_meta.get("year"),
-        "type_code": filename_meta.get("type_code"),
-        "type_label": filename_meta.get("type_label"),
-        "version": filename_meta.get("version"),
-    }
+        try:
+            record = structure_output(cleaned, doc_type, meta)
+            record["event_model"] = event_model
+            records.append(record)
+        except Exception as exc:
+            errors.append({"_error": str(exc), "_file": filepath, "_notice": ref})
 
-    result = structure_output(cleaned, doc_type, meta)
-
-    return result
+    return {"records": records, "errors": errors}
 
 
 def collect_files(input_dir: str) -> list[str]:
@@ -141,6 +268,16 @@ def main():
         "--single", "-s", action="store_true",
         help="Single-process mode (no multiprocessing, for debugging)"
     )
+    parser.add_argument(
+        "--nlp",
+        action="store_true",
+        help="Enable spaCy-based French NLP enrichment (event modeling + entities).",
+    )
+    parser.add_argument(
+        "--nlp-model",
+        default="fr_core_news_sm",
+        help="spaCy model name to use when --nlp is enabled (default: fr_core_news_sm).",
+    )
     args = parser.parse_args()
 
     # Resolve paths
@@ -174,7 +311,10 @@ def main():
 
     # Process files
     start_time = time.time()
-    task_args = [(f, label_lookup, prefix_keys, events_schema) for f in files]
+    task_args = [
+        (f, label_lookup, prefix_keys, events_schema, args.nlp, args.nlp_model)
+        for f in files
+    ]
 
     records = []
     errors = []
@@ -184,10 +324,8 @@ def main():
         print("Processing in single-process mode...")
         for i, task in enumerate(task_args):
             result = process_file(task)
-            if "_error" in result:
-                errors.append(result)
-            else:
-                records.append(result)
+            records.extend(result.get("records", []))
+            errors.extend(result.get("errors", []))
             if (i + 1) % 100 == 0:
                 print(f"  {i + 1}/{len(files)} files processed...")
     else:
@@ -199,10 +337,8 @@ def main():
         with mp.Pool(processes=workers) as pool:
             for i, result in enumerate(pool.imap_unordered(process_file, task_args,
                                                             chunksize=chunksize)):
-                if "_error" in result:
-                    errors.append(result)
-                else:
-                    records.append(result)
+                records.extend(result.get("records", []))
+                errors.extend(result.get("errors", []))
                 if (i + 1) % 1000 == 0:
                     elapsed = time.time() - start_time
                     rate = (i + 1) / elapsed

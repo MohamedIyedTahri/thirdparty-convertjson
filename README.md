@@ -1,358 +1,178 @@
-# JORT Document Parser - Complete Report
+# convertjson (third-party parser)
 
-## Overview
-Structure-first parser for JORT (Journal Officiel de la République Tunisienne) documents. Converts plain-text legal announcements into structured JSON with company information, capital structures, governance, and narrative decomposition.
+Structured parser for JORT OCR text files.
 
-**Current Version:** v1.0 (Legacy)  
-**Status:** Production-ready with documented limitations  
-**Last Updated:** 2026-04-11
+This project ingests `.txt` notices and exports structured JSON with:
+- document metadata
+- extracted legal/company fields
+- event classification
+- optional spaCy French NLP enrichment (`event_model`)
 
----
+## What is implemented
 
-## v1 Performance Metrics
+### 1) Notice-level parsing (major quality fix)
+Input files often contain multiple notices. The pipeline now:
+- cleans page/header OCR noise
+- detects and splits issue text into individual notices
+- parses each notice independently
 
-### Coverage by Document Type
+This prevents mixed/truncated fields caused by parsing one whole issue as a single record.
 
-| Document Type | Count | Success Rate | Notes |
-|---|---|---|---|
-| Constitution SARL | 93 | 95.7% (89/93) | Missing: G0059 (anonymous), A0010, T0101, T0083 |
-| Constitution SA | 7 | 100% (7/7) | ✅ Complete |
-| Modifications | 285 | 93.0% (265/285) | 20 missing names (addenda) |
-| Auctions (VEPA) | 39 | 0% | Intentional — transaction documents |
-| Commerce Funds (FCCC) | 32 | 0% | Intentional — lease documents |
-| Cooperatives (COPB) | 2 | 0% | No name extraction |
-| Associations | 5 | 0% | Generic structure only |
-| Other types | 17 | Variable | Edge cases, low coverage |
-| **TOTAL** | **480** | **75.2% (361/385)** | Excluding non-company doc types |
+### 2) OCR/noise cleaning
+Text cleaning removes recurring artifacts such as:
+- page headers/footers
+- column break markers
+- summary/table sections that pollute fields
 
-### Field-Level Success
+### 3) Optional NLP enrichment (spaCy French)
+When enabled (`--nlp`), each record receives:
+- `primary_event`
+- `event_subtype` (when detected)
+- `secondary_events`
+- `confidence`
+- filtered entities (`people`, `organizations`, `places`)
 
-**Consistently Extracted (>95%):**
-- Document metadata (file name, type)
-- Company name (95.7% SARL, 100% SA)
-- Legal form
-- Capital social
-- Siège social
+## Repository structure
 
-**Partially Extracted (50-90%):**
-- Headquarters structure (70% — nesting bugs)
-- Corporate purpose (65% — OCR/label variations)
-- Duration (80%)
-- Registration details (75%)
+```text
+convertjson/
+├── data.json                  # schema (keywords, aliases, events)
+├── src/
+│   ├── main.py                # CLI + orchestration + notice splitting
+│   ├── parser.py              # line/label parsing
+│   ├── classifier.py          # label + document type + event rules
+│   ├── cleaners.py            # value + text cleaning
+│   ├── structurer.py          # normalized output structures
+│   └── nlp_enrichment.py      # spaCy event/entity enrichment
+├── convert_to_json.py         # legacy wrapper script
+└── *.md                       # delivery and reference docs
+```
 
-**Rarely Extracted (<50%):**
-- Voting conditions (4 in extra_fields)
-- Profit distribution (3 in extra_fields)
-- Complex procedural sections
-
----
-
-## Architecture
-
-### Processing Pipeline
+## Requirements
 
 - Python 3.10+
-- No external dependencies — uses only the standard library (`re`, `json`, `multiprocessing`, `unicodedata`, `argparse`, `glob`).
+- Optional for NLP:
+  - `spacy`
+  - French model `fr_core_news_sm`
 
-## Project layout
-
-```
-rayen/
-├── data.json              # Schema: field keywords, events, aliases
-├── src/
-│   ├── __init__.py
-│   ├── main.py            # CLI entry point + multiprocessing orchestration
-│   ├── utils.py           # normalize(), parse_filename(), TYPE_LABELS
-│   ├── parser.py          # Structure-first line/paragraph parser
-│   ├── classifier.py      # Label → canonical field name lookup
-│   ├── cleaners.py        # Value post-processors (amounts, dates, addresses, ...)
-│   └── structurer.py      # Flat fields → nested per-doc-type JSON
-└── 00XJournal_annonces*/  # Input directories containing .txt files
-```
-
-## Quick start
-
-### 1. Run on a small sample (debugging mode)
+Install NLP dependencies:
 
 ```bash
-cd D:/rayen
-python -m src.main 001Journal_annonces2004 --single -d data.json -o test_output.json --limit 20
+pip install spacy
+python -m spacy download fr_core_news_sm
 ```
 
-Flags:
-- `--single` / `-s` — single-process mode (easier to debug; no multiprocessing)
-- `-d data.json` — path to the schema file
-- `-o test_output.json` — output file path
-- `--limit 20` — only process the first 20 files
+## Usage
 
-### 2. Run on a full directory (multiprocessing)
+Run from project root (`third_party/convertjson`).
+
+### A) Quick sample (single process)
 
 ```bash
-python -m src.main 001Journal_annonces2004 -d data.json -o output.json
+python -m src.main /path/to/direct_text \
+  --single --limit 1 \
+  -d data.json \
+  -o output_sample.json
 ```
 
-Automatically uses all CPU cores. Add `--workers 8` to cap the worker count.
-
-### 3. Run on everything recursively
+### B) Full run (multiprocessing)
 
 ```bash
-python -m src.main . -d data.json -o output_full.json
+python -m src.main /path/to/direct_text \
+  -d data.json \
+  -o output_full.json
 ```
 
-Walks all subdirectories under the current folder looking for `.txt` files.
+### C) NLP-enriched run
 
-## CLI reference
-
+```bash
+python -m src.main /path/to/direct_text \
+  -d data.json \
+  -o output_full_nlp.json \
+  --nlp --nlp-model fr_core_news_sm
 ```
+
+## CLI options
+
+```text
 python -m src.main [input_dir] [options]
 ```
 
-| Flag | Short | Description |
-|---|---|---|
-| `input_dir` | — | Directory to walk (default: current dir) |
-| `--output` | `-o` | Output file path (default: `output_structured.json`) |
-| `--data-json` | `-d` | Path to `data.json` (default: `<input_dir>/data.json`) |
-| `--workers` | `-w` | Worker process count (default: CPU count) |
-| `--limit` | `-l` | Only process first N files (for testing) |
-| `--single` | `-s` | Disable multiprocessing (for debugging) |
+- `input_dir`: source folder containing `.txt` files (recursive scan)
+- `-o, --output`: output JSON path (default: `output_structured.json`)
+- `-d, --data-json`: schema path (default: `<input_dir>/data.json`)
+- `-w, --workers`: worker count (default: CPU count)
+- `-s, --single`: disable multiprocessing
+- `-l, --limit`: process only first N files
+- `--nlp`: enable spaCy enrichment
+- `--nlp-model`: spaCy model name (default: `fr_core_news_sm`)
 
 ## Output format
+
+Top-level JSON:
 
 ```json
 {
   "schema_version": "1.0",
   "parser": "structure-first-v1",
-  "total": 480,
+  "total": 123,
   "errors_count": 0,
-  "records": [ { "document_metadata": {...}, "company_info": {...}, ... } ],
+  "records": [],
   "errors": []
 }
 ```
 
-Each record's shape depends on the document type detected:
+Each record includes parsed fields and, when NLP is enabled:
 
-| Doc type | Structure function | Shape |
-|---|---|---|
-| `constitution_sa` | `structure_constitution_sa` | `company_info`, `capital_structure`, `registration_details`, `governance_and_finance`, `subscription_details`, `management` |
-| `constitution_sarl` / `constitution_suarl` | `structure_constitution_sarl` | `company_info`, `capital_structure`, `management`, `registration_details` |
-| `modification` | `structure_modification` | `company_info`, `content` (narrative) |
-| `auction` (VEPA) | `structure_auction` | `pursuer`, `pursued`, `property`, `starting_price`, `auction_date_location`, ... |
-| `commerce_fund` (FCCC) | `structure_commerce_fund` | `content` (narrative) + `details` |
-| `cooperative` (COPB) | `structure_cooperative` | `cooperative_info`, `management`, `registration_details` |
-| `general` / fallback | `structure_general` | `fields` (flat) + `content` |
-
-## How it works
-
-The pipeline for each file:
-
-1. **`parse_filename`** — extract year, id, type code, version from filenames like `2003A0573SANB2`.
-2. **`parse_document`** (parser.py) — split text into paragraphs, detect ALL-CAPS headers, parse compact header blocks line-by-line, extract `Label : Value` pairs, collect narrative text.
-3. **`classify_label`** (classifier.py) — map free-text labels to canonical field names using a 5-strategy cascade (exact → strip articles → prefix → suffix strip → extra_fields).
-4. **`classify_document`** — decide document type from filename code + version number + header/fields.
-5. **`detect_events`** — keyword scan for 12 event types (nomination, cession, fusion, ...).
-6. **`apply_cleaners`** (cleaners.py) — typed value extraction: `clean_amount`, `clean_date`, `clean_address`, `clean_person`, `clean_shares`, `clean_filing`, ...
-7. **`structure_output`** (structurer.py) — route to the matching per-type structurer, producing nested JSON.
-
-### Parsing strategies
-
-`parse_document` picks one of three strategies based on document shape:
-
-- **Strategy A** — few blank lines + many colons → line-by-line scan (`_line_by_line_scan`) + compact header extraction.
-- **Strategy B** — normal document → compact header extraction on all pre-narrative lines (`_parse_compact_header`), then paragraph-level `Label : Value` parsing on the rest.
-
-The compact header parser recognizes:
-- Legal form lines (`Société anonyme`, `SARL`, `SUARL`, `SA`)
-- Combined legal-form + capital lines (`SARL au capital de 500.000 dinars`)
-- Combined legal-form + name lines (`SARL - SOCOMAC`)
-- Capital lines (`au capital de X dinars`)
-- `Siège social` lines with multi-line address continuation
-- Standalone address lines (Tunisian city + street keyword or leading number)
-- `RC` / `RCS` / `Registre de commerce` patterns
-- `M.F.` / `Matricule fiscal` patterns
-- ALL-CAPS company names (e.g. `CHANTUNI S.A`)
-- Event descriptions with embedded company names (`Convocation ... de la société X`)
-
-## Testing
-
-### Inspect a single record
-
-```bash
-python -c "
-import json
-with open('test_output.json', encoding='utf-8') as f:
-    data = json.load(f)
-for r in data['records']:
-    if '0573SANB2' in r['document_metadata']['file_name']:
-        print(json.dumps(r, ensure_ascii=False, indent=2))
-"
+```json
+"event_model": {
+  "primary_event": "constitution",
+  "event_subtype": null,
+  "secondary_events": ["nomination"],
+  "confidence": 0.91,
+  "nlp_enabled": true,
+  "nlp_model": "fr_core_news_sm",
+  "entities": {
+    "people": [],
+    "organizations": [],
+    "places": []
+  }
+}
 ```
 
-### Measure field coverage
+## Event taxonomy
 
-```bash
-python -c "
-import json
-with open('test_output.json', encoding='utf-8') as f:
-    data = json.load(f)
-v2 = [r for r in data['records'] if r['document_metadata'].get('document_type') == 'Modification']
-has_name = sum(1 for r in v2 if r.get('company_info',{}).get('company_name'))
-raw_only = sum(1 for r in v2 if not r.get('company_info') and r.get('content'))
-print(f'Modifications: {len(v2)}')
-print(f'  with company_name: {has_name} ({100*has_name//len(v2)}%)')
-print(f'  raw content only:  {raw_only} ({100*raw_only//len(v2)}%)')
-"
-```
+The enrichment layer scores and predicts events such as:
+- constitution
+- modification
+- liquidation
+- dissolution
+- vente
+- cession
+- nomination
+- fusion
+- transformation
+- convocation
+- rectificatif
 
-### Debug a single file end-to-end
+Subtype examples:
+- `capital_increase`
+- `capital_decrease`
+- `transfer_head_office`
+- `management_change`
+- `cession_parts`
+- `auction`
+- `commerce_fund`
 
-```bash
-python -c "
-from src.parser import parse_document
-with open('001Journal_annonces2004/2003A0573SANB2.txt', encoding='utf-8') as f:
-    lines = [ln.rstrip('\n') for ln in f.readlines()]
-result = parse_document(lines)
-print('HEADER:', result['header'])
-print('FIELDS:')
-for f in result['fields']:
-    print(' ', f)
-print('PREAMBLE:', (result['preamble'] or '')[:200])
-"
-```
+## Notes and limitations
 
-### Debug the compact header parser in isolation
+- OCR quality still impacts extraction quality.
+- Entity extraction is precision-filtered; some borderline entities may be dropped by design.
+- For very noisy files, rule-based fields may still be more reliable than free-form entity spans.
 
-```bash
-python -c "
-from src.parser import _parse_compact_header
-lines = [
-    'CHANTUNI S.A',
-    'Société anonyme',
-    'au capital de 420.000,000 dinars',
-    'Siège social',
-    '5014 Beni Hassen - Monastir',
-    'RCS : B181991996 Monastir',
-]
-fields, narr = _parse_compact_header(lines)
-for f in fields:
-    print(f)
-print('narrative_start:', narr)
-"
-```
+## Typical workflow
 
-## Performance
-
-- **Throughput**: ~4,000 files/sec per core (single-process); near-linear scaling with workers.
-- **Memory**: constant per-worker (files processed streaming via `Pool.imap_unordered`).
-- **7 million files** on 4 cores ≈ 8 minutes.
-
-Chunksize is auto-computed as `min(500, files // (workers * 4))`.
-
-## Filename convention
-
-Files are named `{year}{id}{type_code}{version}.txt`, e.g. `2003A0573SANB2`:
-
-| Part | Example | Meaning |
-|---|---|---|
-| year | `2003` | Publication year |
-| id | `A0573` | Document id |
-| type_code | `SANB` | Document type (SANB, SRLB, SURLB, VEPA, FCCC, SODB, COPB, APSB) |
-| version | `2` | Version (1 = constitution, ≥2 = modification) |
-
-Type codes:
-
-| Code | Label |
-|---|---|
-| `SANB` | Sociétés Anonymes |
-| `SRLB` | Sociétés à Responsabilité Limitée |
-| `SURLB` | Sociétés Unipersonnelles à Responsabilité Limitée |
-| `VEPA` | Ventes aux Enchères Publiques |
-| `FCCC` | Fonds de Commerce |
-| `SODB` | Sociétés en Dissolution |
-| `COPB` | Coopératives |
-| `APSB` | Associations |
-
-## Extending
-
-### Add a new cleaner
-
-1. Write a pure function `clean_<field>(raw: str) -> <typed>` in `src/cleaners.py`.
-2. Register it in `FIELD_CLEANERS`:
-   ```python
-   FIELD_CLEANERS = {
-       ...
-       "my_new_field": clean_my_new_field,
-   }
-   ```
-
-### Add a new structurer (new doc type)
-
-1. Write `structure_<type>(fields: dict, meta: dict) -> dict` in `src/structurer.py`.
-2. Register in `STRUCTURERS`:
-   ```python
-   STRUCTURERS = {
-       ...
-       "my_type": structure_my_type,
-   }
-   ```
-3. Update `classify_document` in `src/classifier.py` so the new type string is emitted.
-
-### Add a new label alias
-
-Edit `data.json` under the relevant field's keyword list — no code change required. `build_label_lookup` rebuilds the hash table at startup.
-
-### Add an OCR fix
-
-Edit `OCR_FIXES` in `src/utils.py` — the regex is rebuilt automatically.
-
-## Troubleshooting
-
-**`data.json not found`** — pass it explicitly with `-d /path/to/data.json`.
-
-**Weird characters in output** — open the JSON file as UTF-8: `open(path, encoding='utf-8')`. On Windows, `cp1252` is the default and will fail.
-
-**Record ends up as raw `content` blob only** — the compact header parser didn't find a structured block. Run the debug snippet above on the file to see what the parser produced. Most commonly: the company name is buried in the narrative body rather than the header.
-
-**Single file crashes the whole run** — switch to `--single` mode to see the traceback; multiprocessing hides errors inside workers.
-
----
-
-## v1 Detailed Known Issues
-
-### Parser Issues (Fixed/Unfixed)
-
-| Issue | Symptom | Status |
-|---|---|---|
-| Nested colons: "SARL : Dénomination : X" | A0010 not extracted | ✅ Fixed via nested colon detection |
-| Sentence boundary in label | T0101 captures "Sud Confection. Objet" | ✅ Fixed via SENTENCE_BOUNDARY_RE |
-| Multi-line truncation | A0571 was "de" | ✅ Fixed via structured_lv_document detection |
-
-### Cleaner Issues (Unfixed)
-
-| Issue | Impact | Example | Severity |
-|---|---|---|---|
-| Address double-nesting | Visual/API mess | `{"raw": {"raw": "..."}}` | Medium |
-| Bare "D" suffix | Amount parsing | "19.000D" not cleaned | Low (rare) |
-| Word-number capitals | Text numbers stay text | "Trente mille dinars" | Medium |
-| extract_company_name_enhanced broken regex | Non-greedy matching | Was "mé" for "Méditerranéenne" | ✅ Fixed (removed) |
-
-### Schema Gaps (20-30 docs each)
-
-- Missing label variants for objet_social, conditions_admission, repartition_resultats
-- Addendum documents (A0574 style) routed to "modification" with no company data
-- No confidence/quality metadata per record
-- No before/after tracking for modifications
-
----
-
-## v1 → v2 Migration
-
-**Current output:** 361/385 company documents (93.8%)
-
-**v2 will add:**
-1. Fix known bugs (address nesting, amount parsing, addendum routing)
-2. Enhanced structurer with modification change tracking
-3. Per-record quality metadata: `{extraction_quality: {fields_found, fields_missing, confidence}}`
-4. Proper entity extraction with unambiguous source references
-5. Confidence scores per field
-
-**Timeline:** See `V2_PLAN.md`
+1. Run parser without NLP to validate core extraction.
+2. Enable NLP and inspect `event_model` quality on a sample.
+3. Run full corpus.
+4. Build downstream QA checks on key fields (`company_name`, `headquarters`, `capital`, `primary_event`).

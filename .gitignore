@@ -40,3 +40,7 @@ ENV/
 temp/
 temp_output.json
 quality_check_output.json
+
+# Generated parser outputs
+output*.json
+quality_metrics.jsonl
